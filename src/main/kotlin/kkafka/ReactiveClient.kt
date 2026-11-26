@@ -141,17 +141,25 @@ class ReactiveClient<K, V>(
     private fun commitEvent(): Runnable =
         Runnable {
             log.debug("commit event try getOffsetsToCommit")
-            val offsetsToCommit = state.getOffsetsToCommit()
-            log.debug("try async commit: {}", offsetsToCommit)
-            consumer.commitAsync(offsetsToCommit.offsetsToCommit) { offsets, error ->
-                log.debug("Async commit finished")
-                if (error != null) {
-                    state.restoreOffsets(offsetsToCommit.offsetsToCommit)
-                    log.error("error during committing: $offsets. error.message: ${error.message}", error)
-                } else {
-                    state.releaseOffsets(offsetsToCommit.batchSize)
-                    log.debug("Async commit success")
+            val commitBatch = state.getOffsetsToCommit()
+            log.debug("try async commit: {}", commitBatch)
+            if (commitBatch.batchSize == 0) {
+                return@Runnable
+            }
+            try {
+                consumer.commitAsync(commitBatch.offsetsToCommit) { offsets, error ->
+                    log.debug("Async commit finished")
+                    if (error != null) {
+                        state.restoreOffsets(commitBatch)
+                        log.error("error during committing: $offsets. error.message: ${error.message}", error)
+                    } else {
+                        state.releaseOffsets(commitBatch.batchSize)
+                        log.debug("Async commit success")
+                    }
                 }
+            } catch (error: Throwable) {
+                state.restoreOffsets(commitBatch)
+                log.error("error during committing", error)
             }
         }
 

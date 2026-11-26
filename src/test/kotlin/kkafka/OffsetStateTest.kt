@@ -35,6 +35,35 @@ class OffsetStateTest {
     }
 
     @Test
+    fun `should restore the complete batch after a failed commit`() {
+        val state = OffsetState<String, ByteArray>()
+        val tp = TopicPartition("topic", 0)
+
+        state.consumeOffset(createMockRecords(tp, listOf(10L, 11L, 12L)))
+        state.ack(tp, 10L)
+        state.ack(tp, 11L)
+        state.ack(tp, 12L)
+
+        val batch = state.getOffsetsToCommit()
+
+        assertEquals(3, batch.batchSize)
+        assertEquals(13L, batch.offsetsToCommit[tp]?.offset())
+        assertEquals(0, state.getOffsetsToCommitCount())
+        assertEquals(3, state.getRecordsInProgress())
+
+        state.restoreOffsets(batch)
+
+        assertEquals(3, state.getOffsetsToCommitCount())
+
+        val retry = state.getOffsetsToCommit()
+        assertEquals(3, retry.batchSize)
+        assertEquals(13L, retry.offsetsToCommit[tp]?.offset())
+
+        state.releaseOffsets(retry.batchSize)
+        assertEquals(0, state.getRecordsInProgress())
+    }
+
+    @Test
     fun `should correctly track records in progress`() {
         val state = OffsetState<String, ByteArray>()
         val tp = TopicPartition("topic", 0)

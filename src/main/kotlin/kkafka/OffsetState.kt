@@ -16,6 +16,8 @@ import kotlin.concurrent.write
 class OffsetState<K, V> {
     data class OffsetsToCommit(
         val offsetsToCommit: Map<TopicPartition, OffsetAndMetadata>,
+        val consumedOffsets: Map<TopicPartition, Set<Long>>,
+        val acknowledgedOffsets: Map<TopicPartition, Set<Long>>,
         val batchSize: Int,
     )
 
@@ -28,9 +30,11 @@ class OffsetState<K, V> {
     private val offsetsToCommitLock = ReentrantReadWriteLock()
 
     fun consumeOffset(records: ConsumerRecords<K, V>) {
-        records.partitions().forEach { tp ->
-            val offsets = consumedOffsets.computeIfAbsent(tp) { TreeSet() }
-            records.records(tp).forEach { r -> offsets.add(r.offset()) }
+        offsetsToCommitLock.write {
+            records.partitions().forEach { tp ->
+                val offsets = consumedOffsets.computeIfAbsent(tp) { TreeSet() }
+                records.records(tp).forEach { r -> offsets.add(r.offset()) }
+            }
         }
         recordsInProgress.addAndGet(records.count())
     }
@@ -39,10 +43,22 @@ class OffsetState<K, V> {
         recordsInProgress.addAndGet(-1 * batchSize)
     }
 
-    fun restoreOffsets(offsetsToRestore: Map<TopicPartition, OffsetAndMetadata>) {
-        offsetsToRestore.forEach { (tp, offset) ->
-            val offsets = consumedOffsets.computeIfAbsent(tp) { TreeSet() }
-            offsets.add(offset.offset() - 1)
+    fun restoreOffsets(batch: OffsetsToCommit) {
+        offsetsToCommitLock.write {
+            batch.consumedOffsets.forEach { (tp, offsetsToRestore) ->
+                consumedOffsets
+                    .getOrPut(tp) { TreeSet() }
+                    .addAll(offsetsToRestore)
+            }
+
+            batch.acknowledgedOffsets.forEach { (tp, offsetsToRestore) ->
+                val offsets = offsetsToCommit.computeIfAbsent(tp) { TreeSet() }
+                offsetsToRestore.forEach { offset ->
+                    if (offsets.add(offset)) {
+                        offsetsToCommitCount.incrementAndGet()
+                    }
+                }
+            }
         }
     }
 
@@ -63,6 +79,8 @@ class OffsetState<K, V> {
     fun getOffsetsToCommit(): OffsetsToCommit {
         offsetsToCommitLock.write {
             val result = mutableMapOf<TopicPartition, OffsetAndMetadata>()
+            val consumedOffsetsToRestore = mutableMapOf<TopicPartition, MutableSet<Long>>()
+            val acknowledgedOffsetsToRestore = mutableMapOf<TopicPartition, MutableSet<Long>>()
             var batchSize = 0
             consumedOffsets.forEach { (tp, offsets) ->
                 offsetsToCommit.computeIfPresent(tp) { _, offsetsTp ->
@@ -74,6 +92,12 @@ class OffsetState<K, V> {
                         if (earliestToCommit != earliestUncommited) {
                             break
                         }
+                        consumedOffsetsToRestore
+                            .getOrPut(tp) { TreeSet() }
+                            .add(earliestUncommited)
+                        acknowledgedOffsetsToRestore
+                            .getOrPut(tp) { TreeSet() }
+                            .add(earliestToCommit)
                         toCommitIterator.remove()
                         unCommitedIterator.remove()
                         offsetsToCommitCount.decrementAndGet()
@@ -86,7 +110,12 @@ class OffsetState<K, V> {
                 }
             }
             log.debug("getOffsetsToCommitCount decrement ${getOffsetsToCommitCount()}")
-            return OffsetsToCommit(result, batchSize)
+            return OffsetsToCommit(
+                result,
+                consumedOffsetsToRestore.mapValues { it.value.toSet() },
+                acknowledgedOffsetsToRestore.mapValues { it.value.toSet() },
+                batchSize,
+            )
         }
     }
 }
