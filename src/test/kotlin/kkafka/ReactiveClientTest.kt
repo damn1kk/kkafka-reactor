@@ -76,7 +76,6 @@ class ReactiveClientTest {
         val topic = uniqueTopic()
         val reactiveClient: ReactiveClient<String, ByteArray> = ReactiveClient(consumerProps(), listOf(topic))
 
-        // Produce some test messages
         val messages = listOf("msg1", "msg2", "msg3")
         for (msg in messages) {
             KafkaProducer<String, ByteArray>(producerProps()).use { producer ->
@@ -84,7 +83,6 @@ class ReactiveClientTest {
             }
         }
 
-        // Consume messages
         val receivedMessages = mutableListOf<String>()
         val latch = CountDownLatch(messages.size)
 
@@ -100,7 +98,6 @@ class ReactiveClientTest {
                 fail("Error during consumption: ${error.message}")
             })
 
-        // Wait for all messages to be consumed
         assertTrue(latch.await(10, TimeUnit.SECONDS))
 
         // Verify all messages were received
@@ -115,13 +112,11 @@ class ReactiveClientTest {
 
         val reactiveClient: ReactiveClient<String, ByteArray> = ReactiveClient(consumerProps(), listOf(topic1, topic2))
 
-        // Produce messages to both topics
         KafkaProducer<String, ByteArray>(producerProps()).use { producer ->
             producer.send(ProducerRecord(topic1, "key", "msg-topic1".toByteArray(Charsets.UTF_8)))
             producer.send(ProducerRecord(topic2, "key2", "msg-topic2".toByteArray(Charsets.UTF_8)))
         }
 
-        // Consume from multiple topics
         val receivedMessages = mutableListOf<String>()
         val latch = CountDownLatch(2)
 
@@ -150,7 +145,6 @@ class ReactiveClientTest {
         val topic = uniqueTopic()
         val reactiveClient: ReactiveClient<String, ByteArray> = ReactiveClient(consumerProps(), listOf(topic))
         val producer = KafkaProducer<String, ByteArray>(producerProps())
-        // Produce initial message
         producer.send(ProducerRecord(topic, "key", "initial".toByteArray(Charsets.UTF_8)))
 
         val receivedMessages = mutableListOf<String>()
@@ -181,7 +175,6 @@ class ReactiveClientTest {
             .during(Duration.ofSeconds(2))
             .until { receivedMessages.size == 1 }
 
-        // Resume and consume
         reactiveClient.resume()
 
         assertTrue(pausedMessageLatch.await(10, TimeUnit.SECONDS))
@@ -202,12 +195,10 @@ class ReactiveClientTest {
         val messageCount = 5
         val latch = CountDownLatch(messageCount)
 
-        // Produce messages
         for (i in 1..messageCount) {
             producer.send(ProducerRecord(topic, "key", "msg-$i".toByteArray(Charsets.UTF_8)))
         }
 
-        // Start consuming and acknowledge offsets
         reactiveClient
             .start()
             .subscribe({ records ->
@@ -217,14 +208,11 @@ class ReactiveClientTest {
                 }
             })
 
-        // Wait for all messages to be consumed and acknowledged
         assertTrue(latch.await(10, TimeUnit.SECONDS))
 
-        // Trigger manual commit and wait for it
         reactiveClient.commit()
         Thread.sleep(500)
 
-        // Verify committed offsets
         val partitions =
             kafkaConsumer
                 .partitionsFor(topic)
@@ -384,7 +372,6 @@ class ReactiveClientTest {
         val messageCount = 100
         val latch = CountDownLatch(messageCount)
 
-        // Produce 100 messages
         for (i in 1..messageCount) {
             producer.send(ProducerRecord(topic, "key", "msg-$i".toByteArray(Charsets.UTF_8)))
         }
@@ -418,7 +405,6 @@ class ReactiveClientTest {
         val messageCount = 5
         val latch = CountDownLatch(messageCount)
 
-        // Produce messages to multiple partitions
         for (i in 1..messageCount) {
             producer.send(ProducerRecord(topic, i % 3, "key", "msg-$i".toByteArray(Charsets.UTF_8)))
         }

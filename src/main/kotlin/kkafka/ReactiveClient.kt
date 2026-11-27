@@ -31,6 +31,7 @@ class ReactiveClient<K, V>(
     private val commitBatchSize: Int = 5
     private val commitInterval: Duration = Duration.ofMillis(5000)
     private val isPaused = AtomicBoolean(false)
+    private var pausedForBackpressure = false // Accessed only on the consumer scheduler.
 
     private lateinit var periodicallyCommitDisposable: Disposable
 
@@ -63,7 +64,7 @@ class ReactiveClient<K, V>(
             )
 
         return Flux
-            .create { sink: FluxSink<ConsumerRecords<K, V>> ->
+            .create({ sink: FluxSink<ConsumerRecords<K, V>> ->
                 isRunning.set(true) //
 
                 val pollTask =
@@ -75,15 +76,19 @@ class ReactiveClient<K, V>(
                             }
                             kotlin
                                 .runCatching {
-                                    val requested = sink.requestedFromDownstream()
-                                    log.debug("requested: $requested")
-                                    if (requested > 0) {
-                                        val records = consumer.poll(pollTimeout)
-                                        if (!records.isEmpty) {
-                                            log.debug("Emitting ${records.count()}")
-                                            state.consumeOffset(records)
-                                            sink.next(records)
+                                    pausedForBackpressure = sink.requestedFromDownstream() == 0L
+                                    updateFetchPause()
+
+                                    // Poll even while fetching is paused to service the consumer group.
+                                    val records = consumer.poll(pollTimeout)
+                                    if (!records.isEmpty && !sink.isCancelled) {
+                                        check(sink.requestedFromDownstream() > 0) {
+                                            "Kafka returned records while delivery was backpressured"
                                         }
+                                        log.debug("Emitting ${records.count()}")
+                                        state.consumeOffset(records)
+                                        sink.next(records)
+                                        pausedForBackpressure = sink.requestedFromDownstream() == 0L
                                     }
                                 }.onFailure { ex ->
                                     log.error("Got error during polling", ex)
@@ -110,7 +115,8 @@ class ReactiveClient<K, V>(
                     periodicallyCommitDisposable.dispose()
                     scheduler.schedule { consumer.close() }
                 }
-            }.doOnError { error ->
+            }, FluxSink.OverflowStrategy.ERROR)
+            .doOnError { error ->
                 log.error("Got error: ${error.message}", error)
                 isRunning.set(false)
                 scheduler.schedule { consumer.close() }
@@ -167,7 +173,7 @@ class ReactiveClient<K, V>(
         Runnable {
             if (isPaused.compareAndSet(false, true)) {
                 log.warn("pause consumer")
-                consumer.pause(consumer.assignment())
+                updateFetchPause()
             }
         }
 
@@ -175,9 +181,23 @@ class ReactiveClient<K, V>(
         Runnable {
             if (isPaused.compareAndSet(true, false)) {
                 log.info("resume consumer")
-                consumer.resume(consumer.assignment())
+                updateFetchPause()
             }
         }
+
+    private fun shouldPauseFetching(): Boolean = isPaused.get() || pausedForBackpressure
+
+    private fun updateFetchPause() {
+        val assigned = consumer.assignment()
+        val paused = consumer.paused()
+        if (shouldPauseFetching()) {
+            val toPause = assigned - paused
+            if (toPause.isNotEmpty()) consumer.pause(toPause)
+        } else {
+            val toResume = assigned intersect paused
+            if (toResume.isNotEmpty()) consumer.resume(toResume)
+        }
+    }
 
     inner class RebalanceListener : ConsumerRebalanceListener {
         override fun onPartitionsRevoked(partitions: MutableCollection<TopicPartition>) {
@@ -189,7 +209,7 @@ class ReactiveClient<K, V>(
 
         override fun onPartitionsAssigned(partitions: MutableCollection<TopicPartition>) {
             log.info("onPartitionsAssigned: $partitions")
-            if (isPaused.get()) {
+            if (shouldPauseFetching()) {
                 log.info("pause topic partitions: [$partitions]")
                 consumer.pause(partitions)
             }
