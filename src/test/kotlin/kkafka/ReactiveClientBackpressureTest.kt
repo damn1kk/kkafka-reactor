@@ -10,6 +10,8 @@ import org.junit.jupiter.api.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.mock
+import org.mockito.kotlin.timeout
+import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 import reactor.test.StepVerifier
 import java.time.Duration
@@ -57,16 +59,13 @@ class ReactiveClientBackpressureTest {
         }
 
         val client = ReactiveClient(consumer, listOf("topic"))
-        try {
-            StepVerifier
-                .create(client.start().map { it.iterator().next().offset() }, 0)
-                .then { assertTrue(polledWhilePaused.await(8, TimeUnit.SECONDS)) }
-                .thenRequest(2)
-                .expectNext(0L, 1L)
-                .thenCancel()
-                .verify(Duration.ofSeconds(12))
-        } finally {
-            client.scheduler.dispose()
-        }
+        StepVerifier
+            .create(client.start().map { it.iterator().next().offset() }, 0)
+            .then { assertTrue(polledWhilePaused.await(8, TimeUnit.SECONDS)) }
+            .thenRequest(2)
+            .expectNext(0L, 1L)
+            .thenCancel()
+            .verify(Duration.ofSeconds(12))
+        verify(consumer, timeout(5000)).close()
     }
 }

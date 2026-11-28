@@ -95,7 +95,7 @@ reactiveClient.resume()
 
 | Method | Description |
 |--------|-------------|
-| `start(): Flux<ConsumerRecords<K, V>>` | Starts the consumer and returns a Flux that emits ConsumerRecords |
+| `start(): Flux<ConsumerRecords<K, V>>` | Returns a Flux that starts the consumer on subscription and emits ConsumerRecords. Each client instance accepts one subscription. Create a new client to restart. |
 | `pause()` | Pauses the consumer, preventing new records from being emitted |
 | `resume()` | Resumes the consumer after a pause |
 | `ack(topicPartition, offset)` | Acknowledges a message at the given offset |

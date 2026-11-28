@@ -265,7 +265,7 @@ class ReactiveClientTest {
     }
 
     @Test
-    fun `should handle broker disconnection`() {
+    fun `should report an unreachable broker at startup`() {
         val topic = uniqueTopic()
         val brokenProps =
             mapOf(
@@ -276,6 +276,7 @@ class ReactiveClientTest {
                 ConsumerConfig.AUTO_OFFSET_RESET_CONFIG to "earliest",
                 ConsumerConfig.REQUEST_TIMEOUT_MS_CONFIG to 3000,
                 ConsumerConfig.CONNECTIONS_MAX_IDLE_MS_CONFIG to 1000,
+                ConsumerConfig.DEFAULT_API_TIMEOUT_MS_CONFIG to 5_000,
             )
 
         val reactiveClient: ReactiveClient<String, ByteArray> = ReactiveClient(brokenProps, listOf(topic))

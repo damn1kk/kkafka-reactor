@@ -5,14 +5,16 @@ import org.apache.kafka.clients.consumer.ConsumerRebalanceListener
 import org.apache.kafka.clients.consumer.ConsumerRecords
 import org.apache.kafka.clients.consumer.KafkaConsumer
 import org.apache.kafka.common.TopicPartition
-import reactor.core.Disposable
+import reactor.core.Disposables
 import reactor.core.publisher.Flux
 import reactor.core.publisher.FluxSink
 import reactor.core.scheduler.Scheduler
 import reactor.core.scheduler.Schedulers
 import java.time.Duration
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class ReactiveClient<K, V>(
     private val consumer: KafkaConsumer<K, V>,
@@ -25,7 +27,13 @@ class ReactiveClient<K, V>(
 
     companion object : Log
 
-    private val isRunning = AtomicBoolean(false)
+    private enum class Lifecycle {
+        NEW,
+        STARTED,
+        STOPPED,
+    }
+
+    private val lifecycle = AtomicReference(Lifecycle.NEW)
     private val state: OffsetState<K, V> = OffsetState()
     private val pollTimeout: Duration = Duration.ofMillis(1000)
     private val commitBatchSize: Int = 5
@@ -33,94 +41,85 @@ class ReactiveClient<K, V>(
     private val isPaused = AtomicBoolean(false)
     private var pausedForBackpressure = false // Accessed only on the consumer scheduler.
 
-    private lateinit var periodicallyCommitDisposable: Disposable
-
     val scheduler: Scheduler = Schedulers.newSingle("groupIdScheduler")
 
-    private fun validateConnection(): Throwable? =
-        try {
-            consumer.listTopics()
-            null
-        } catch (e: Exception) {
-            e
+    /** Starts Kafka work on the first subscription. Each client instance accepts one subscription. */
+    fun start(): Flux<ConsumerRecords<K, V>> =
+        Flux.defer {
+            if (lifecycle.compareAndSet(Lifecycle.NEW, Lifecycle.STARTED)) {
+                consume()
+            } else {
+                Flux.error(IllegalStateException("ReactiveClient accepts only one subscription"))
+            }
         }
 
-    fun start(): Flux<ConsumerRecords<K, V>> {
-        val connectionError = validateConnection()
-        if (connectionError != null) {
-            return Flux.error(connectionError)
-        }
-
-        scheduler.schedule {
-            log.info("subscribe topics: $topics")
-            consumer.subscribe(topics, RebalanceListener())
-        }
-        periodicallyCommitDisposable =
-            Schedulers.parallel().schedulePeriodically(
-                { scheduler.schedule { commitEvent() } },
-                commitInterval.toMillis(),
-                commitInterval.toMillis(),
-                TimeUnit.MILLISECONDS,
-            )
-
-        return Flux
+    private fun consume(): Flux<ConsumerRecords<K, V>> =
+        Flux
             .create({ sink: FluxSink<ConsumerRecords<K, V>> ->
-                isRunning.set(true) //
+                val tasks = Disposables.composite()
+                scheduler.schedule {
+                    if (sink.isCancelled) return@schedule
 
-                val pollTask =
-                    scheduler.schedulePeriodically(
-                        {
-                            log.debug("Start poll task")
-                            if (!isRunning.get() || sink.isCancelled) {
-                                return@schedulePeriodically
-                            }
-                            kotlin
-                                .runCatching {
-                                    pausedForBackpressure = sink.requestedFromDownstream() == 0L
-                                    updateFetchPause()
-
-                                    // Poll even while fetching is paused to service the consumer group.
-                                    val records = consumer.poll(pollTimeout)
-                                    if (!records.isEmpty && !sink.isCancelled) {
-                                        check(sink.requestedFromDownstream() > 0) {
-                                            "Kafka returned records while delivery was backpressured"
-                                        }
-                                        log.debug("Emitting ${records.count()}")
-                                        state.consumeOffset(records)
-                                        sink.next(records)
-                                        pausedForBackpressure = sink.requestedFromDownstream() == 0L
-                                    }
-                                }.onFailure { ex ->
-                                    log.error("Got error during polling", ex)
-                                    if (!sink.isCancelled) {
-                                        sink.error(ex)
-                                    }
-                                }
-                        },
-                        0,
-                        pollTimeout.toMillis(),
-                        TimeUnit.MILLISECONDS,
-                    )
-
-                sink.onCancel {
-                    isRunning.set(false)
-                    pollTask.dispose()
-                    periodicallyCommitDisposable.dispose()
-                    scheduler.schedule { consumer.close() }
+                    runCatching {
+                        consumer.listTopics()
+                        if (sink.isCancelled) return@schedule
+                        log.info("subscribe topics: $topics")
+                        consumer.subscribe(topics, RebalanceListener())
+                        tasks.add(
+                            scheduler.schedulePeriodically(
+                                { poll(sink) },
+                                0,
+                                pollTimeout.toMillis(),
+                                TimeUnit.MILLISECONDS,
+                            ),
+                        )
+                        tasks.add(
+                            scheduler.schedulePeriodically(
+                                commitEvent(),
+                                commitInterval.toMillis(),
+                                commitInterval.toMillis(),
+                                TimeUnit.MILLISECONDS,
+                            ),
+                        )
+                    }.onFailure { sink.error(it) }
                 }
 
+                // Queue cleanup behind startup and any consumer operation already in progress.
                 sink.onDispose {
-                    isRunning.set(false)
-                    pollTask.dispose()
-                    periodicallyCommitDisposable.dispose()
-                    scheduler.schedule { consumer.close() }
+                    if (lifecycle.compareAndSet(Lifecycle.STARTED, Lifecycle.STOPPED)) {
+                        scheduler.schedule {
+                            tasks.dispose()
+                            try {
+                                consumer.close()
+                            } finally {
+                                scheduler.dispose()
+                            }
+                        }
+                    }
                 }
             }, FluxSink.OverflowStrategy.ERROR)
-            .doOnError { error ->
-                log.error("Got error: ${error.message}", error)
-                isRunning.set(false)
-                scheduler.schedule { consumer.close() }
-            }.publishOn(Schedulers.boundedElastic(), 1)
+            .doOnError { log.error("Kafka consumer failed", it) }
+            .publishOn(Schedulers.boundedElastic(), 1)
+
+    private fun poll(sink: FluxSink<ConsumerRecords<K, V>>) {
+        if (lifecycle.get() == Lifecycle.STOPPED || sink.isCancelled) return
+
+        runCatching {
+            pausedForBackpressure = sink.requestedFromDownstream() == 0L
+            updateFetchPause()
+
+            // Poll even while fetching is paused to service the consumer group.
+            val records = consumer.poll(pollTimeout)
+            if (!records.isEmpty && !sink.isCancelled) {
+                check(sink.requestedFromDownstream() > 0) {
+                    "Kafka returned records while delivery was backpressured"
+                }
+                log.debug("Emitting ${records.count()}")
+                state.consumeOffset(records)
+                sink.next(records)
+                pausedForBackpressure = sink.requestedFromDownstream() == 0L
+            }
+        }.onFailure { sink.error(it) }
     }
 
     fun ack(topicPartition: TopicPartition, offset: Long) {
@@ -133,19 +132,29 @@ class ReactiveClient<K, V>(
     }
 
     fun commit() {
-        scheduler.schedule(commitEvent())
+        scheduleWhileOpen(commitEvent())
     }
 
     fun pause() {
-        scheduler.schedule(pauseEvent())
+        scheduleWhileOpen(pauseEvent())
     }
 
     fun resume() {
-        scheduler.schedule(resumeEvent())
+        scheduleWhileOpen(resumeEvent())
+    }
+
+    private fun scheduleWhileOpen(task: Runnable) {
+        if (lifecycle.get() == Lifecycle.STOPPED) return
+        try {
+            scheduler.schedule { if (lifecycle.get() != Lifecycle.STOPPED) task.run() }
+        } catch (error: RejectedExecutionException) {
+            if (lifecycle.get() != Lifecycle.STOPPED) throw error
+        }
     }
 
     private fun commitEvent(): Runnable =
         Runnable {
+            if (lifecycle.get() == Lifecycle.STOPPED) return@Runnable
             log.debug("commit event try getOffsetsToCommit")
             val commitBatch = state.getOffsetsToCommit()
             log.debug("try async commit: {}", commitBatch)
