@@ -10,7 +10,6 @@ import reactor.core.publisher.Flux
 import reactor.core.publisher.FluxSink
 import reactor.core.scheduler.Scheduler
 import reactor.core.scheduler.Schedulers
-import java.time.Duration
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -19,10 +18,20 @@ import java.util.concurrent.atomic.AtomicReference
 class ReactiveClient<K, V>(
     private val consumer: KafkaConsumer<K, V>,
     private val topics: Collection<String>,
+    private val properties: ReactiveClientProperties,
 ) {
-    constructor(configProperties: Map<String, Any>, topics: Collection<String>) : this(
+    constructor(consumer: KafkaConsumer<K, V>, topics: Collection<String>) : this(consumer, topics, ReactiveClientProperties())
+
+    constructor(configProperties: Map<String, Any>, topics: Collection<String>) : this(configProperties, topics, ReactiveClientProperties())
+
+    constructor(
+        configProperties: Map<String, Any>,
+        topics: Collection<String>,
+        properties: ReactiveClientProperties,
+    ) : this(
         KafkaConsumer(configProperties),
         topics,
+        properties,
     )
 
     companion object : Log
@@ -35,9 +44,6 @@ class ReactiveClient<K, V>(
 
     private val lifecycle = AtomicReference(Lifecycle.NEW)
     private val state: OffsetState<K, V> = OffsetState()
-    private val pollTimeout: Duration = Duration.ofMillis(1000)
-    private val commitBatchSize: Int = 5
-    private val commitInterval: Duration = Duration.ofMillis(5000)
     private val isPaused = AtomicBoolean(false)
     private var pausedForBackpressure = false // Accessed only on the consumer scheduler.
 
@@ -69,15 +75,15 @@ class ReactiveClient<K, V>(
                             scheduler.schedulePeriodically(
                                 { poll(sink) },
                                 0,
-                                pollTimeout.toMillis(),
+                                properties.pollTimeout.toMillis(),
                                 TimeUnit.MILLISECONDS,
                             ),
                         )
                         tasks.add(
                             scheduler.schedulePeriodically(
                                 commitEvent(),
-                                commitInterval.toMillis(),
-                                commitInterval.toMillis(),
+                                properties.commitInterval.toMillis(),
+                                properties.commitInterval.toMillis(),
                                 TimeUnit.MILLISECONDS,
                             ),
                         )
@@ -109,7 +115,7 @@ class ReactiveClient<K, V>(
             updateFetchPause()
 
             // Poll even while fetching is paused to service the consumer group.
-            val records = consumer.poll(pollTimeout)
+            val records = consumer.poll(properties.pollTimeout)
             if (!records.isEmpty && !sink.isCancelled) {
                 check(sink.requestedFromDownstream() > 0) {
                     "Kafka returned records while delivery was backpressured"
@@ -126,7 +132,7 @@ class ReactiveClient<K, V>(
         log.debug("ack: t: ${topicPartition.topic()} p: ${topicPartition.partition()} o: $offset")
         val currentOffsetsToCommitCount = state.ack(topicPartition, offset)
         log.debug("getOffsetsToCommitCount: $currentOffsetsToCommitCount")
-        if (commitBatchSize > 0 && currentOffsetsToCommitCount >= commitBatchSize) {
+        if (properties.commitBatchSize > 0 && currentOffsetsToCommitCount >= properties.commitBatchSize) {
             commit()
         }
     }
